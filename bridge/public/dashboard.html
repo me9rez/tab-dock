@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TabDock 看板</title>
+<!-- 零依赖、零 CDN。布局按「一屏」设计：body 不滚动，长列表在卡片内部滚。 -->
+<style>
+  :root {
+    --bg:#0f1115; --panel:#171a21; --line:#262b36; --text:#e6e9ef; --dim:#8b94a7;
+    --accent:#5b8def; --ok:#38b48b; --bad:#d4636b;
+    --h1:rgba(91,141,239,.22); --h2:rgba(91,141,239,.40); --h3:rgba(91,141,239,.62); --h4:rgba(91,141,239,.88);
+  }
+  @media (prefers-color-scheme: light) {
+    :root { --bg:#f6f7f9; --panel:#fff; --line:#e3e6ec; --text:#1b1f27; --dim:#68707f; }
+  }
+  * { box-sizing:border-box; }
+  html, body { height:100%; }
+  body {
+    margin:0; overflow:hidden; background:var(--bg); color:var(--text);
+    padding:12px 16px 14px; display:flex; flex-direction:column; gap:9px;
+    font:13px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  h1 { font-size:15px; margin:0; font-weight:650; letter-spacing:.2px; }
+  header { display:flex; align-items:center; gap:8px; flex:0 0 auto; }
+  .sub { color:var(--dim); font-size:11.5px; }
+  .spacer { flex:1; }
+  button {
+    background:var(--panel); color:var(--text); border:1px solid var(--line);
+    border-radius:7px; padding:3px 9px; font-size:11.5px; cursor:pointer; line-height:1.6;
+  }
+  button:hover { border-color:var(--accent); }
+  button.on { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .badge { font-size:10.5px; padding:1px 7px; border-radius:999px; border:1px solid var(--line); color:var(--dim); white-space:nowrap; }
+  .badge.ok { color:var(--ok); border-color:color-mix(in srgb, var(--ok) 40%, transparent); }
+  .badge.bad { color:var(--bad); border-color:color-mix(in srgb, var(--bad) 40%, transparent); }
+
+  /* ---- KPI 一排放完 ---- */
+  .kpis { display:grid; grid-template-columns:repeat(6, minmax(0,1fr)); gap:9px; flex:0 0 auto; }
+  .kpi {
+    background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:6px 11px; min-width:0;
+    box-shadow:0 1px 2px rgba(0,0,0,.14);
+  }
+  @media (prefers-color-scheme: light) { .kpi { box-shadow:0 1px 2px rgba(16,24,40,.05); } }
+  .kpi .k { color:var(--dim); font-size:10.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .kpi .v { font-size:20px; font-weight:680; font-variant-numeric:tabular-nums; line-height:1.22; letter-spacing:-.2px; }
+  .kpi .v small { font-size:10.5px; font-weight:400; color:var(--dim); margin-left:2px; }
+  .kpi .n { color:var(--dim); font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+  /* ---- 主体：三列两行，第二行填满剩余高度 ---- */
+  main {
+    flex:1 1 auto; min-height:0; display:grid; gap:9px;
+    grid-template-columns:1.18fr 1fr .92fr;
+    grid-template-rows:auto minmax(0,1fr);
+    grid-template-areas:"heat heat heat" "repos chart side";
+  }
+  .card {
+    background:var(--panel); border:1px solid var(--line); border-radius:12px;
+    padding:10px 13px; display:flex; flex-direction:column; min-height:0; overflow:hidden;
+    box-shadow:0 1px 2px rgba(0,0,0,.14);
+  }
+  @media (prefers-color-scheme: light) { .card { box-shadow:0 1px 2px rgba(16,24,40,.05); } }
+  .heat-card { grid-area:heat; }
+  .card.repos { grid-area:repos; }
+  .mid { grid-area:chart; display:flex; flex-direction:column; gap:9px; min-height:0; }
+  .mid .chartc { flex:1 1 auto; }
+  .card.sidec { grid-area:side; }
+  .title { font-size:11.5px; color:var(--dim); margin-bottom:7px; display:flex; align-items:center; gap:7px; flex-wrap:nowrap; flex:0 0 auto; }
+  .title b { color:var(--text); font-weight:650; font-size:12.5px; white-space:nowrap; letter-spacing:.1px; }
+  .mono { font-family:ui-monospace, Consolas, monospace; font-size:10.5px; color:var(--dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .empty { color:var(--dim); font-size:11.5px; padding:14px 0; text-align:center; }
+  .scroll-body { flex:1 1 auto; min-height:0; overflow-y:auto; padding-right:4px; }
+  .scroll-body::-webkit-scrollbar { width:6px; }
+  .scroll-body::-webkit-scrollbar-thumb { background:var(--line); border-radius:3px; }
+
+  /* ---- 热力图 ---- */
+  .heat-layout { display:flex; gap:40px; align-items:flex-start; justify-content:flex-start; }
+  .heat-wrap { overflow-x:auto; padding-bottom:2px; min-width:0; }
+  .heat-months { display:flex; gap:3px; margin-left:26px; margin-bottom:3px; }
+  .heat-months span { font-size:9.5px; color:var(--dim); white-space:nowrap; }
+  .heat-body { display:flex; gap:6px; }
+  .heat-days { display:grid; grid-template-rows:repeat(7,13px); gap:3px; width:18px; }
+  .heat-days span { font-size:9px; color:var(--dim); line-height:13px; }
+  .heat { display:grid; grid-auto-flow:column; grid-template-rows:repeat(7,13px); gap:3px; }
+  .cell { width:13px; height:13px; border-radius:2.5px; background:color-mix(in srgb, var(--line) 72%, transparent); }
+  .cell:hover { outline:1px solid var(--accent); outline-offset:1px; }
+  .cell.l1 { background:var(--h1); } .cell.l2 { background:var(--h2); }
+  .cell.l3 { background:var(--h3); } .cell.l4 { background:var(--h4); }
+  .heat-side { display:grid; grid-template-columns:repeat(3, minmax(104px, 132px)); gap:14px; flex:0 0 auto; }
+  .hs { border-left:2px solid var(--line); padding-left:9px; min-width:0; }
+  .hs .k { font-size:10.5px; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .hs .v { font-size:16px; font-weight:650; font-variant-numeric:tabular-nums; }
+  .hs .v small { font-size:10.5px; font-weight:400; color:var(--dim); margin-left:2px; }
+  .heat-top {
+    flex:1 1 340px; min-width:220px; display:flex; flex-direction:column; gap:7px;
+    border-left:2px solid var(--line); padding-left:14px;
+  }
+  .heat-top .cap { font-size:10.5px; color:var(--dim); margin-bottom:1px; }
+  .ht-row { display:grid; grid-template-columns:minmax(0,1fr) 32px; gap:6px; align-items:center; font-size:11px; }
+  .ht-row .n { color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .ht-row .c { text-align:right; color:var(--dim); font-variant-numeric:tabular-nums; }
+  .ht-bar { grid-column:1 / -1; height:3px; background:var(--line); border-radius:2px; overflow:hidden; margin-top:-2px; }
+  .ht-bar > i { display:block; height:100%; background:linear-gradient(90deg, var(--h2), var(--h4)); border-radius:2px; }
+  @media (max-width: 1320px) { .heat-top { display:none; } }
+  .heat-foot { display:flex; align-items:center; gap:12px; margin-top:7px; font-size:10.5px; color:var(--dim); flex-wrap:wrap; flex:0 0 auto; }
+  .heat-foot .scale { display:flex; align-items:center; gap:3px; }
+  .heat-foot .scale i { width:13px; height:13px; border-radius:2px; display:block; }
+
+  /* ---- 仓库榜 ---- */
+  .rank {
+    display:grid; grid-template-columns:20px minmax(0,1fr) 46px; gap:4px 8px; align-items:center;
+    margin:0 -6px 5px; padding:3px 6px; border-radius:7px;
+  }
+  .rank:hover { background:color-mix(in srgb, var(--accent) 7%, transparent); }
+  .rank .no { color:var(--dim); font-size:10px; text-align:right; font-variant-numeric:tabular-nums; }
+  .rank .repo { min-width:0; }
+  .rank .repo a { color:var(--text); text-decoration:none; font-size:12px; display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .rank .repo a:hover { color:var(--accent); }
+  .rank .repo em { font-style:normal; display:block; color:var(--dim); font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .rank .cnt { text-align:right; font-variant-numeric:tabular-nums; font-size:14px; font-weight:650; }
+  .rank .cnt small { font-size:9.5px; font-weight:400; color:var(--dim); margin-left:1px; }
+  .rank .bar { grid-column:2 / 3; height:3px; background:var(--line); border-radius:2px; overflow:hidden; margin-top:-2px; }
+  .rank .bar > i { display:block; height:100%; background:linear-gradient(90deg, var(--h2), var(--h4)); border-radius:2px; }
+
+  /* ---- 折线 ---- */
+  svg.chart { width:100%; flex:1 1 auto; min-height:120px; display:block; }
+
+  /* ---- 批次 / 设备 ---- */
+  .dock {
+    display:flex; align-items:center; gap:8px; padding:5px 6px; margin:0 -6px;
+    border-top:1px solid var(--line); flex-wrap:wrap; border-radius:7px;
+  }
+  #docks .dock:hover { background:color-mix(in srgb, var(--accent) 6%, transparent); }
+  #docks .dock .dn { cursor:pointer; }
+  #docks .dock .dn:hover b { color:var(--accent); }
+  #docks .dock .caret { display:inline-block; width:10px; color:var(--dim); font-size:10px; transition:transform .12s; transform:rotate(0deg); }
+  #docks .dock.open .caret { transform:rotate(90deg); }
+  .pages { flex:1 0 100%; display:none; margin:2px 0 6px 16px; padding-left:8px; border-left:2px solid var(--line); }
+  .dock.open .pages { display:block; }
+  .page-item { font-size:11px; padding:1px 0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .page-item a { color:var(--text); text-decoration:none; }
+  .page-item a:hover { color:var(--accent); }
+  .page-item a b { font-weight:600; }
+  .page-item a span { color:var(--dim); }
+  .dock:first-child { border-top:0; }
+  .dock .dn { flex:1; min-width:0; }
+  .dock .dn b { font-weight:500; font-size:12px; display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .dock .dn span { display:block; color:var(--dim); font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .dock button { padding:1px 8px; font-size:11px; }
+  @media (max-width: 1080px) {
+    main { grid-template-columns:1fr 1fr; grid-template-areas:"heat heat" "repos chart" "side side"; grid-template-rows:auto minmax(0,1fr) auto; }
+    .sidec { max-height:220px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>TabDock</h1>
+  <span class="sub" id="rangeLabel">近 12 周</span>
+  <span class="spacer"></span>
+  <button id="w12" class="on">12 周</button>
+  <button id="m6">6 月</button>
+  <button id="y1">1 年</button>
+  <button id="syncBtn">同步</button>
+  <span class="badge" id="syncBadge">同步未知</span>
+  <span class="badge" id="liveBadge">—</span>
+</header>
+
+<div class="kpis" id="kpis"></div>
+
+<main>
+  <section class="card heat-card">
+    <div class="title">
+      <b>收藏热力图</b>
+      <span class="mono" id="heatHint">—</span>
+      <span class="spacer"></span>
+      <span class="badge" id="peakDay">—</span>
+    </div>
+    <div class="heat-layout">
+      <div class="heat-wrap">
+        <div class="heat-months" id="heatMonths"></div>
+        <div class="heat-body">
+          <div class="heat-days"><span></span><span>一</span><span></span><span>三</span><span></span><span>五</span><span></span></div>
+          <div class="heat" id="heat"></div>
+        </div>
+      </div>
+      <div class="heat-side" id="heatStats"></div>
+      <div class="heat-top" id="heatTop"></div>
+    </div>
+    <div class="heat-foot">
+      <span>每格一天，深浅 = 当天收藏的页面数</span>
+      <span class="scale"><span>少</span><i class="cell"></i><i class="cell l1"></i><i class="cell l2"></i><i class="cell l3"></i><i class="cell l4"></i><span>多</span></span>
+    </div>
+  </section>
+
+  <section class="card repos">
+    <div class="title"><b>仓库收藏榜</b><span class="mono" id="repoHint">—</span></div>
+    <div id="repos" class="scroll-body"><div class="empty">暂无数据</div></div>
+  </section>
+
+  <div class="mid">
+    <section class="card chartc">
+      <div class="title">
+        <b>标签数曲线</b>
+        <span class="spacer"></span>
+        <button id="c7" class="on">7 天</button>
+        <button id="c30">30 天</button>
+      </div>
+      <svg id="chart" class="chart" viewBox="0 0 800 200" preserveAspectRatio="none"></svg>
+      <div class="mono" id="chartHint">每分钟取该分钟峰值，跨设备相加</div>
+    </section>
+    <section class="card" style="flex:0 0 auto">
+      <div class="title"><b>设备与同步</b></div>
+      <div id="devices"></div>
+    </section>
+  </div>
+
+  <section class="card sidec">
+    <div class="title"><b>收藏批次</b><span class="badge" id="dockCount">0</span><span class="spacer"></span><span class="mono">点「启航」整批打开</span></div>
+    <div id="docks" class="scroll-body"><div class="empty">暂无批次</div></div>
+  </section>
+</main>
+
+<script>
+var state = { days: 84, chartDays: 7, open: {}, repos: [], ts: null };   // open：展开的批次 id，自动刷新后保持
+var $ = function (id) { return document.getElementById(id); };
+var fmt = function (n) { return n == null ? '—' : Number(n).toLocaleString('zh-CN'); };
+var dur = function (s) {
+  if (!s) return '—';
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.round(s / 60) + 'm';
+  return (s / 3600).toFixed(1) + 'h';
+};
+function get(path) {
+  return fetch(path, { headers: { Accept: 'application/json' } }).then(function (res) {
+    if (!res.ok) throw new Error(path + ' → ' + res.status);
+    return res.json();
+  });
+}
+function escapeHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+function pad2(n) { return (n < 10 ? '0' : '') + n; }
+function dayKey(d) { return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+
+function kpi(label, value, unit, note) {
+  return '<div class="kpi"><div class="k">' + label + '</div><div class="v">' + value +
+    (unit ? '<small>' + unit + '</small>' : '') + '</div>' +
+    (note ? '<div class="n">' + note + '</div>' : '') + '</div>';
+}
+
+function renderKpis(col, ov) {
+  var t = col.totals || {};
+  var a = col.allTime || {};
+  var perBatch = t.batches ? (t.pages / t.batches).toFixed(1) : '—';
+  $('kpis').innerHTML = [
+    kpi('累计收藏', fmt(a.batches), '次', '共 ' + fmt(a.pages) + ' 个页面'),
+    kpi('窗口内收藏', fmt(t.batches), '次', (col.range.fromDay || '-') + ' 起'),
+    kpi('不同仓库', fmt(a.repos), '个', '窗口内 ' + fmt(t.repos) + ' 个'),
+    kpi('收藏过的天', fmt(t.activeDays), '天', '平均每批 ' + perBatch + ' 页'),
+    kpi('平均驻留', dur(ov && ov.avgDwellSeconds), '', (ov && ov.dwellSamples ? ov.dwellSamples + ' 个样本' : '样本不足')),
+    kpi('当前活跃标签', fmt(ov && ov.liveTabs), '个', '休眠标签不计')
+  ].join('');
+}
+
+function level(pages) {
+  if (!pages) return 0;
+  if (pages < 5) return 1;
+  if (pages < 15) return 2;
+  if (pages < 40) return 3;
+  return 4;
+}
+
+function renderHeatmap(col) {
+  var map = {};
+  var maxPages = 0, peak = null;
+  (col.heatmap || []).forEach(function (x) {
+    map[x.day] = x;
+    if (x.pages > maxPages) { maxPages = x.pages; peak = x; }
+  });
+
+  var today = new Date(); today.setHours(0, 0, 0, 0);
+  var start = new Date(today); start.setDate(start.getDate() - (state.days - 1));
+  var firstDay = (col.range && col.range.firstDay) || '';
+  if (firstDay) {
+    var fp = firstDay.split('-');
+    var fd = new Date(Number(fp[0]), Number(fp[1]) - 1, Number(fp[2]));
+    if (fd > start) start = fd;
+  }
+  start.setDate(start.getDate() - start.getDay());
+
+  var cells = [];
+  for (var d = new Date(start); d <= today; d.setDate(d.getDate() + 1)) cells.push(new Date(d));
+
+  var html = '';
+  var weeks = [];
+  for (var i = 0; i < cells.length; i++) {
+    var dt = cells[i];
+    var key = dayKey(dt);
+    var rec = map[key];
+    var lv = rec ? level(rec.pages) : 0;
+    if (i % 7 === 0) weeks.push(dt);
+    var title = rec ? key + ' · ' + rec.batches + ' 批 / ' + rec.pages + ' 页' : key + ' · 无收藏';
+    html += '<span class="cell' + (lv ? ' l' + lv : '') + '" title="' + title + '"></span>';
+  }
+  $('heat').innerHTML = html;
+
+  var months = '', prev = -1;
+  weeks.forEach(function (w) {
+    var m = w.getMonth();
+    months += '<span style="width:13px">' + (m !== prev ? (m + 1) + '月' : '') + '</span>';
+    prev = m;
+  });
+  $('heatMonths').innerHTML = months;
+
+  $('heatHint').textContent = col.range.fromDay + ' ~ ' + col.range.toDay + ' · ' + fmt(col.totals.pages) + ' 页';
+  $('peakDay').textContent = peak ? ('最多一天 ' + peak.day + '：' + peak.pages + ' 页') : '暂无收藏';
+
+  var keys = Object.keys(map).sort();
+  var last7 = 0;
+  var cutoff = new Date(today); cutoff.setDate(cutoff.getDate() - 6);
+  keys.forEach(function (k) {
+    var p = k.split('-');
+    var dt2 = new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]));
+    if (dt2 >= cutoff) last7 += map[k].pages;
+  });
+  var streak = 0, best = 0, prevT = 0;
+  keys.forEach(function (k) {
+    var p = k.split('-');
+    var t = new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2])).getTime();
+    streak = (prevT && t - prevT === 86400000) ? streak + 1 : 1;
+    if (streak > best) best = streak;
+    prevT = t;
+  });
+  var perDay = keys.length ? (col.totals.pages / keys.length).toFixed(1) : '—';
+  renderHeatTop();
+  $('heatStats').innerHTML =
+    '<div class="hs"><div class="k">最近 7 天</div><div class="v">' + fmt(last7) + '<small>页</small></div></div>' +
+    '<div class="hs"><div class="k">最长连续</div><div class="v">' + best + '<small>天</small></div></div>' +
+    '<div class="hs"><div class="k">有收藏的天均</div><div class="v">' + perDay + '<small>页</small></div></div>';
+}
+
+// 宽屏右上角：收藏最多的几个仓库（数据来自 /stats/repos，渲染时从 state.repos 取）
+function renderHeatTop() {
+  var el = $('heatTop');
+  var list = (state.repos || []).slice(0, 5);
+  if (!list.length) { el.innerHTML = ''; return; }
+  var max = Math.max.apply(null, list.map(function (x) { return x.times; }));
+  el.innerHTML = '<div class="cap">收藏最多</div>' + list.map(function (r) {
+    return '<div class="ht-row"><span class="n" title="' + escapeHtml(r.repo) + '">' + escapeHtml(r.repo) + '</span>' +
+      '<span class="c">' + r.times + ' 次</span>' +
+      '<div class="ht-bar"><i style="width:' + Math.max(4, (r.times / max) * 100).toFixed(1) + '%"></i></div></div>';
+  }).join('');
+}
+
+function renderRepos(data) {
+  var list = data.repos || [];
+  if (!list.length) { $('repos').innerHTML = '<div class="empty">这段时间没有收藏</div>'; return; }
+  var max = Math.max.apply(null, list.map(function (x) { return x.times; }));
+  var html = '';
+  list.forEach(function (r, i) {
+    var when = r.lastAt ? new Date(r.lastAt) : null;
+    html += '<div class="rank">' +
+      '<div class="no">' + (i + 1) + '</div>' +
+      '<div class="repo"><a href="' + r.url + '" target="_blank" rel="noopener" title="' + escapeHtml(r.repo) + '">' + escapeHtml(r.repo) + '</a>' +
+      '<em>' + r.pages + ' 页' + (when ? ' · 最近 ' + pad2(when.getMonth() + 1) + '-' + pad2(when.getDate()) : '') + '</em></div>' +
+      '<div class="cnt">' + r.times + '<small>次</small></div>' +
+      '<div class="bar"><i style="width:' + Math.max(3, (r.times / max) * 100).toFixed(1) + '%"></i></div>' +
+      '</div>';
+  });
+  $('repos').innerHTML = html;
+  $('repoHint').textContent = data.count + ' 个仓库 · 按批次数排';
+  state.repos = list;
+  renderHeatTop();
+}
+
+function renderChart(ts) {
+  if (ts) state.ts = ts;
+  ts = ts || state.ts || { points: [] };
+  var svg = $('chart');
+  var W = Math.max(200, Math.round(svg.clientWidth || 800));
+  var H = Math.max(100, Math.round(svg.clientHeight || 200));
+  var P = 22;
+  var pts = (ts.points || []).filter(function (p) { return Number.isFinite(p.value); });
+  svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+  if (pts.length < 2) {
+    svg.innerHTML = '<text x="400" y="100" text-anchor="middle" fill="#8b94a7" font-size="12">数据还不够</text>';
+    return;
+  }
+  var maxV = Math.max(1, Math.max.apply(null, pts.map(function (p) { return p.value; })));
+  var minT = pts[0].t, maxT = pts[pts.length - 1].t || minT + 1;
+  function x(t) { return P + ((t - minT) / (maxT - minT || 1)) * (W - P * 2); }
+  function y(v) { return H - P - (v / maxV) * (H - P * 2); }
+  var line = pts.map(function (p, i) { return (i ? 'L' : 'M') + x(p.t).toFixed(1) + ' ' + y(p.value).toFixed(1); }).join(' ');
+  var area = line + ' L' + x(maxT).toFixed(1) + ' ' + (H - P) + ' L' + x(minT).toFixed(1) + ' ' + (H - P) + ' Z';
+  var grid = [0, 0.5, 1].map(function (f) {
+    var gy = (H - P - f * (H - P * 2)).toFixed(1);
+    return '<line x1="' + P + '" x2="' + (W - P) + '" y1="' + gy + '" y2="' + gy + '" stroke="currentColor" stroke-opacity="0.08"/>' +
+      '<text x="2" y="' + (Number(gy) + 3) + '" fill="currentColor" fill-opacity="0.4" font-size="10">' + Math.round(f * maxV) + '</text>';
+  }).join('');
+  function dayFmt(t) { var d = new Date(t); return (d.getMonth() + 1) + '/' + d.getDate(); }
+  var seen = {};
+  var labels = [0, Math.floor(pts.length / 2), pts.length - 1].filter(function (i) {
+    var k = dayFmt(pts[i].t);
+    if (seen[k]) return false;
+    seen[k] = 1; return true;
+  }).map(function (i) {
+    var p = pts[i];
+    return '<text x="' + x(p.t).toFixed(1) + '" y="' + (H - 4) + '" text-anchor="middle" fill="currentColor" fill-opacity="0.4" font-size="10">' + dayFmt(p.t) + '</text>';
+  }).join('');
+  svg.innerHTML = grid +
+    '<path d="' + area + '" fill="var(--accent)" fill-opacity="0.12"/>' +
+    '<path d="' + line + '" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linejoin="round"/>' + labels;
+  $('chartHint').textContent = pts.length + ' 个分钟点 · 峰值 ' + maxV;
+}
+
+function repoOfUrl(url) {
+  var m = String(url || '').match(/^https?:\/\/(?:www\.)?github\.com\/([^/?#]+)\/([^/?#]+)/i);
+  return m ? m[1] + '/' + m[2] : '';
+}
+
+function pageItem(p) {
+  var url = typeof p === 'string' ? p : ((p && p.url) || '');
+  if (!url) return '';
+  var label = url.replace(/^https?:\/\/(www\.)?github\.com\//i, '');
+  var slash = label.indexOf('/');
+  var repo = slash > 0 ? label.slice(0, slash) : label;
+  var rest = slash > 0 ? label.slice(slash) : '';
+  return '<div class="page-item" title="' + escapeHtml(url) + '">' +
+    '<a href="' + escapeHtml(url) + '" target="_blank" rel="noopener"><b>' + escapeHtml(repo) + '</b><span>' + escapeHtml(rest) + '</span></a></div>';
+}
+
+function renderDocks(d) {
+  $('dockCount').textContent = String(d.count || 0);
+  var list = d.docks || [];
+  if (!list.length) { $('docks').innerHTML = '<div class="empty">暂无批次</div>'; return; }
+  // 只保留仍然存在的展开项，避免渲染状态无限增长
+  var alive = {};
+  list.forEach(function (x) { if (state.open[x.id]) alive[x.id] = 1; });
+  state.open = alive;
+
+  $('docks').innerHTML = list.map(function (x) {
+    var age = x.createdAt ? Math.floor((Date.now() - x.createdAt) / 86400000) : 0;
+    var urls = (x.repos || []).map(function (p) { return typeof p === 'string' ? p : ((p && p.url) || ''); }).filter(Boolean);
+    var repos = {};
+    urls.forEach(function (u) { var r = repoOfUrl(u); if (r) repos[r] = 1; });
+    var repoCount = Object.keys(repos).length;
+    var open = !!state.open[x.id];
+    return '<div class="dock' + (open ? ' open' : '') + '" data-id="' + escapeHtml(x.id) + '">' +
+      '<div class="dn" role="button" tabindex="0">' +
+      '<b><span class="caret">▶</span>' + escapeHtml(x.name) + '</b>' +
+      '<span>' + urls.length + ' 个页面 · ' + repoCount + ' 个仓库 · ' + (age ? age + ' 天前' : '今天') + '</span></div>' +
+      '<button class="sail">启航</button>' +
+      '<div class="pages">' + (urls.map(pageItem).join('') || '<div class="empty">这批没有页面</div>') + '</div>' +
+      '</div>';
+  }).join('');
+
+  // 展开 / 收起
+  Array.prototype.forEach.call(document.querySelectorAll('#docks .dock .dn'), function (head) {
+    var row = head.closest('.dock');
+    function toggle() {
+      var id = row.dataset.id;
+      var willOpen = !row.classList.contains('open');
+      row.classList.toggle('open', willOpen);
+      if (willOpen) state.open[id] = 1; else delete state.open[id];
+    }
+    head.addEventListener('click', toggle);
+    head.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
+  });
+
+  Array.prototype.forEach.call(document.querySelectorAll('.dock .sail'), function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var id = btn.closest('.dock').dataset.id;
+      btn.disabled = true; btn.textContent = '…';
+      fetch('/docks/' + encodeURIComponent(id) + '/sail', { method: 'POST' })
+        .then(function (r) { return r.json(); })
+        .then(function (b) { btn.textContent = b.ok ? '已开 ' + b.opened : '失败'; })
+        .catch(function () { btn.textContent = '失败'; })
+        .then(function () { setTimeout(function () { btn.disabled = false; btn.textContent = '启航'; }, 1600); });
+    });
+  });
+}
+
+function renderDevices(d) {
+  var st = d.sync || {};
+  var line = st.lastOkAt ? '上次成功 ' + new Date(st.lastOkAt).toLocaleTimeString('zh-CN', { hour12: false })
+    : (st.lastError ? '异常：' + st.lastError : '尚未同步');
+  $('devices').innerHTML =
+    '<div class="dock"><div class="dn"><b>本机 ' + escapeHtml(st.deviceId || '?') + '</b><span>' + escapeHtml(line) + '</span></div>' +
+    '<span class="badge ' + (st.lastError ? 'bad' : st.lastOkAt ? 'ok' : '') + '">' + (st.lastOkAt ? '正常' : st.lastError ? '异常' : '待同步') + '</span></div>';
+}
+
+function loadAll() {
+  return Promise.all([
+    get('/stats/collections?range=' + state.days + 'd').catch(function () { return null; }),
+    get('/stats/repos?range=' + state.days + 'd&limit=60').catch(function () { return null; }),
+    get('/stats/overview?range=30d').catch(function () { return null; }),
+    get('/stats/timeseries?range=' + state.chartDays + 'd').catch(function () { return null; }),
+    get('/docks').catch(function () { return null; }),
+    get('/stats/devices').catch(function () { return null; }),
+    get('/health').catch(function () { return null; })
+  ]).then(function (r) {
+    if (r[0]) { renderKpis(r[0], r[2]); renderHeatmap(r[0]); }
+    else if (r[2]) { renderKpis({ totals: {}, allTime: {}, range: { fromDay: '-' } }, r[2]); }
+    if (r[1]) renderRepos(r[1]);
+    if (r[3]) renderChart(r[3]);
+    if (r[4]) renderDocks(r[4]);
+    if (r[5]) renderDevices(r[5]);
+
+    var st = (r[5] && r[5].sync) || (r[6] && r[6].sync) || null;
+    if (st) {
+      var badge = $('syncBadge');
+      badge.textContent = st.lastError ? '同步异常' : st.lastOkAt ? '同步正常' : '待同步';
+      badge.className = 'badge ' + (st.lastError ? 'bad' : st.lastOkAt ? 'ok' : '');
+    }
+    if (r[6]) $('liveBadge').textContent = (r[6].tabCount != null ? r[6].tabCount + ' 标签' : '扩展未连接') + (r[6].stale ? ' · 过期' : '');
+    $('rangeLabel').textContent = '近 ' + (state.days >= 365 ? '1 年' : state.days >= 180 ? '6 个月' : state.days / 7 + ' 周');
+  });
+}
+
+function setRange(days, id) {
+  state.days = days;
+  ['w12', 'm6', 'y1'].forEach(function (x) { $(x).classList.toggle('on', x === id); });
+  loadAll().catch(function () {});
+}
+$('w12').addEventListener('click', function () { setRange(84, 'w12'); });
+$('m6').addEventListener('click', function () { setRange(180, 'm6'); });
+$('y1').addEventListener('click', function () { setRange(365, 'y1'); });
+$('c7').addEventListener('click', function () { state.chartDays = 7; $('c7').classList.add('on'); $('c30').classList.remove('on'); loadAll().catch(function () {}); });
+$('c30').addEventListener('click', function () { state.chartDays = 30; $('c30').classList.add('on'); $('c7').classList.remove('on'); loadAll().catch(function () {}); });
+$('syncBtn').addEventListener('click', function () {
+  var b = $('syncBtn'); b.disabled = true; b.textContent = '…';
+  fetch('/sync', { method: 'POST' }).catch(function () {}).then(function () {
+    b.disabled = false; b.textContent = '同步'; loadAll().catch(function () {});
+  });
+});
+
+var reloadTimer = null;
+function scheduleReload() {
+  if (reloadTimer) return;
+  reloadTimer = setTimeout(function () { reloadTimer = null; loadAll().catch(function () {}); }, 5000);
+}
+try {
+  var es = new EventSource('/events');
+  es.onmessage = function (ev) {
+    try { var m = JSON.parse(ev.data); if (m.type === 'snapshot' || m.type === 'docks' || m.type === 'connected') scheduleReload(); } catch (e) {}
+  };
+} catch (e) {}
+
+loadAll().catch(function () {});
+setInterval(function () { loadAll().catch(function () {}); }, 60000);
+
+var rzTimer = null;
+window.addEventListener('resize', function () {
+  if (rzTimer) clearTimeout(rzTimer);
+  rzTimer = setTimeout(function () { if (state.ts) renderChart(state.ts); }, 150);
+});
+</script>
+</body>
+</html>

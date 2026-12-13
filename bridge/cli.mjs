@@ -10,6 +10,12 @@
  *   node cli.mjs activate 12345
  *   node cli.mjs close 12345
  *   node cli.mjs watch           # 跟随 SSE 打印变化
+ *   node cli.mjs docks           # 收藏批次（含同步来源）
+ *   node cli.mjs sync --dry      # 手动同步，--dry 只出计划
+ *   node cli.mjs stats           # 近 7 天概览
+ *   node cli.mjs hosts           # Top 站点
+ *   node cli.mjs dashboard       # 打印看板地址
+ *   node cli.mjs decrypt <路径>  # 解出仓库里的一个文件（排障用）
  */
 
 const HOST = process.env.TABBRIDGE_HOST || '127.0.0.1';
@@ -181,8 +187,92 @@ async function main() {
       break;
     }
 
+    case 'docks': {
+      const { status, body } = await api('/docks' + (flag('all') ? '?all=1' : ''));
+      if (json) return console.log(JSON.stringify(body, null, 2));
+      if (status !== 200) return console.log('不可用：' + (body.error || status));
+      if (!body.count) return console.log('（没有收藏批次）');
+      console.log(`共 ${body.count} 批\n`);
+      for (const d of body.docks) {
+        const age = d.createdAt ? Math.floor((Date.now() - d.createdAt) / 86400000) : 0;
+        const mark = d.deleted ? '（已删）' : '';
+        console.log(` ${pad(d.id, 40)}${pad(d.name, 20)}${d.pages} 页  ${age} 天前  ${d.origin || '?'}${mark}`);
+      }
+      break;
+    }
+
+    case 'sync': {
+      const dry = !!flag('dry');
+      const { status, body } = await api('/sync' + (dry ? '?dry=1' : ''), 'POST');
+      console.log(JSON.stringify({ status, ...body }, null, 2));
+      break;
+    }
+
+    case 'stats': {
+      const range = flag('range') || '7d';
+      const { body } = await api('/stats/overview?range=' + encodeURIComponent(range));
+      if (json) return console.log(JSON.stringify(body, null, 2));
+      if (!body.ok) return console.log('不可用：' + body.error);
+      const secs = (s) => (s < 60 ? s + 's' : s < 3600 ? Math.round(s / 60) + 'm' : (s / 3600).toFixed(1) + 'h');
+      console.log(`区间 ${body.range.fromDay} ~ ${body.range.toDay}`);
+      console.log(` 打开 / 关闭 : ${body.tabsOpened} / ${body.tabsClosed}`);
+      console.log(` 切换激活    : ${body.activates}`);
+      console.log(` 平均驻留    : ${secs(body.avgDwellSeconds || 0)}（${body.dwellSamples} 个样本）`);
+      console.log(` 活跃时长    : ${secs(body.activeSeconds || 0)}`);
+      console.log(` 当前标签    : ${body.liveTabs}（峰值 ${body.peak}）`);
+      console.log(` 收藏积压    : ${body.docks.count} 批 / ${body.docks.pages} 页，最老 ${body.docks.oldestAgeDays} 天`);
+      break;
+    }
+
+    case 'hosts': {
+      const range = flag('range') || '30d';
+      const { body } = await api('/stats/hosts?range=' + encodeURIComponent(range) + '&limit=' + (flag('limit') || 20));
+      if (json) return console.log(JSON.stringify(body, null, 2));
+      if (!body.ok) return console.log('不可用：' + body.error);
+      for (const h of body.hosts || []) {
+        console.log(' ' + pad(h.host, 36) + pad(Math.round(h.activeSeconds) + 's', 10) + h.opens + ' 次打开');
+      }
+      break;
+    }
+
+    case 'dashboard': {
+      console.log(BASE + '/dashboard');
+      break;
+    }
+
+    case 'decrypt': {
+      const p = argv[1];
+      if (!p) {
+        console.error('用法: node cli.mjs decrypt <仓库内路径>，例如 peers/ab12cd34.json');
+        process.exit(1);
+      }
+      const { loadConfig } = await import('./config.mjs');
+      const { createGiteeTransport } = await import('./gitee.mjs');
+      const { deriveKey, unseal } = await import('./crypto.mjs');
+      const cfg = loadConfig();
+      const t = createGiteeTransport(cfg);
+      const got = await t.read(p);
+      if (!got) {
+        console.error('仓库里没有这个文件: ' + p);
+        process.exit(1);
+      }
+      if (p === 'version.json') {
+        console.log(got.buf.toString('utf8'));
+        break;
+      }
+      const ver = await t.read('version.json');
+      if (!ver) {
+        console.error('仓库里没有 version.json，无法派生密钥');
+        process.exit(1);
+      }
+      const meta = JSON.parse(ver.buf.toString('utf8'));
+      const key = deriveKey(cfg.sync.passphrase, meta.kdfSalt);
+      console.log(unseal(key, p, got.buf).toString('utf8'));
+      break;
+    }
+
     default:
-      console.log('用法: node cli.mjs <health|tabs|active|windows|watch|activate|close|mute|pin|reload> [参数]');
+      console.log('用法: node cli.mjs <health|tabs|active|windows|watch|activate|close|mute|pin|reload|docks|sync|stats|hosts|dashboard|decrypt> [参数]');
   }
 }
 

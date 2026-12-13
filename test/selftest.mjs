@@ -7,6 +7,8 @@
  */
 
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -61,8 +63,11 @@ const snapshot = {
 
 const main = async () => {
   console.log('▶ 启动桥（端口 ' + PORT + '）');
+  // 数据目录必须隔离：真实桥可能正在跑并持有 bridge.lock，共用一个库会互相顶掉
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tabdock-selftest-'));
   const bridge = spawn(process.execPath, [path.join(ROOT, 'bridge', 'server.mjs'), '--port', String(PORT)], {
-    stdio: ['ignore', 'pipe', 'pipe']
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, TABDOCK_DATA_DIR: dataDir, TABDOCK_SYNC_DISABLED: '1' }
   });
   let bridgeOut = '';
   bridge.stdout.on('data', (d) => { bridgeOut += d.toString(); });
@@ -219,6 +224,75 @@ const main = async () => {
 
   const t8 = await http('/tabs');
   check('快照更新后 /tabs 变 3 条', t8.body.count === 3, t8.body.count);
+
+  // ---- 存储 / 批次 / 统计 / 同步 ----
+  console.log('▶ 存储与批次 API');
+  const hSt = await http('/health');
+  check('/health 带存储与同步状态', hSt.body.storage && hSt.body.storage.ok === true, hSt.body.storage);
+  check('设备号是 8 位', /^[0-9a-f]{8}$/.test(hSt.body.storage.deviceId || ''), hSt.body.storage);
+
+  const createdBody = await (async () => {
+    const res = await fetch(BASE + '/docks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: BASE },
+      body: JSON.stringify({ name: '12-13 22:30', repos: ['https://github.com/a/b/issues/1', 'https://github.com/a/b/pull/2'] })
+    });
+    return { status: res.status, body: await res.json() };
+  })();
+  check('POST /docks 新建成功', createdBody.status === 201 && createdBody.body.dock.id, createdBody);
+  const dockId = createdBody.body.dock.id;
+
+  const list1 = await http('/docks');
+  check('GET /docks 返回 1 批', list1.body.count === 1 && list1.body.docks[0].pages === 2, list1.body);
+
+  const patched = await (async () => {
+    const res = await fetch(BASE + '/docks/' + dockId, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Origin: BASE },
+      body: JSON.stringify({ name: '改个名字' })
+    });
+    return { status: res.status, body: await res.json() };
+  })();
+  check('PATCH /docks/:id 改名', patched.status === 200 && patched.body.dock.name === '改个名字', patched.body);
+
+  inbox.length = 0;
+  const sail = await http('/docks/' + dockId + '/sail', 'POST', { Origin: BASE });
+  const openCmds = inbox.filter((m) => m.type === 'cmd' && m.action === 'open');
+  check('启航下发 open 命令', sail.body.ok === true && openCmds.length === 2, { sail: sail.body, cmds: openCmds.length });
+
+  const stOverview = await http('/stats/overview?range=7d');
+  check('/stats/overview 可用', stOverview.status === 200 && stOverview.body.ok === true, stOverview.body);
+  check('统计到关闭事件（快照少了两条）', stOverview.body.tabsClosed >= 2, stOverview.body.tabsClosed);
+  check('Overview 带活跃标签数', typeof stOverview.body.liveTabs === 'number', stOverview.body.liveTabs);
+
+  const tsSeries = await http('/stats/timeseries?range=7d');
+  check('/stats/timeseries 可用', tsSeries.status === 200 && Array.isArray(tsSeries.body.points), tsSeries.body.points);
+  const stHosts = await http('/stats/hosts?range=30d&limit=5');
+  check('/stats/hosts 可用', stHosts.status === 200 && Array.isArray(stHosts.body.hosts), stHosts.body);
+  const stCol = await http('/stats/collections?range=12w');
+  check('/stats/collections 可用', stCol.status === 200 && stCol.body.ok === true && Array.isArray(stCol.body.heatmap), stCol.body);
+  check('热力图里能找到今天的收藏', (stCol.body.heatmap || []).some((h) => h.batches >= 1), stCol.body.heatmap);
+  const stRepo = await http('/stats/repos?range=12w&limit=5');
+  check('/stats/repos 可用', stRepo.status === 200 && Array.isArray(stRepo.body.repos), stRepo.body);
+  check('自检批次进了仓库榜且次数为 1', (stRepo.body.repos || []).some((r) => r.times === 1), stRepo.body.repos);
+
+  const stDevices = await http('/stats/devices');
+  check('/stats/devices 带自身设备号', stDevices.body.ok === true && /^[0-9a-f]{8}$/.test(stDevices.body.self || ''), stDevices.body);
+
+  const delRes = await http('/docks/' + dockId, 'DELETE', { Origin: BASE });
+  check('DELETE 只打墓碑', delRes.status === 200 && delRes.body.ok === true, delRes.body);
+  const afterLive = await http('/docks');
+  const afterEverything = await http('/docks?all=1');
+  check('墓碑后不可见但仍在库里', afterLive.body.count === 0 && afterEverything.body.docks.some((d) => d.deleted), {
+    live: afterLive.body.count, all: afterEverything.body.count
+  });
+
+  const dashRes = await fetch(BASE + '/dashboard');
+  const dashBody = await dashRes.text();
+  check('GET /dashboard 返回单页 HTML', dashRes.status === 200 && dashBody.includes('TabDock 看板'), dashRes.status);
+
+  const syncDry = await http('/sync?dry=1', 'POST', { Origin: BASE });
+  check('同步未配置时给出明确错误而非崩溃', syncDry.status >= 400 && syncDry.body.ok === false, syncDry.body);
 
   // ---- 断开 ----
   ws.close();

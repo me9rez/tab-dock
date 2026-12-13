@@ -44,6 +44,33 @@ CDP 调试端口）都要有一个本地进程。桥做这一层，同时让浏�
 - 每批可展开页面清单、单条打开；删除有二次确认
 - 数据存 `chrome.storage.local`（最多 50 批），重启浏览器都在；popup 不依赖桥，桥挂了收藏照常可用
 
+### 数据同步与看板
+
+桥现在自带一个本地 SQLite（`node:sqlite`，依旧零依赖），把标签事件、收藏批次与聚合落库，
+于是标签页有了「历史」，收藏批次能在多台机器之间对齐。
+
+- **看板**：`http://127.0.0.1:17890/dashboard`（单文件 HTML，无 CDN，离线可开）
+- **接口**：`GET /stats/{overview,timeseries,hosts,devices,collections,repos}`、`GET|POST /docks`、`POST /sync`
+- **命令行**：`node bridge/cli.mjs stats` / `docks` / `sync --dry` / `decrypt <路径>`
+
+跨设备同步的拓扑是「每台设备只写自己那个文件」，走 Gitee 私有仓库的 contents API，
+内容用 AES-256-GCM 加密后上传：
+
+```bash
+TABDOCK_GITEE_TOKEN=你的私人令牌 TABDOCK_SYNC_PASSPHRASE=你的口令 node bridge/server.mjs
+```
+
+```
+tabdock_sync/
+  version.json              {schema, minReader, kdfSalt}
+  peers/<deviceId>.json     每设备一个，只写自己的
+  rollup/<deviceId>-YYYY-MM.json
+```
+
+- 跨设备只同步**收藏批次与日聚合**；原始标签事件不出本机，本机保留 30 天
+- 仓库必须先在 Gitee 上手工建好并设为**私有**——程序不会自动建仓，避免默认建出公开仓库
+- 令牌与口令只从环境变量读，配置文件里写了也不生效；`config.json` 只放 owner/repo/branch
+
 ### 安全模型
 
 - 桥只绑 `127.0.0.1`，不监听外部网卡
@@ -51,6 +78,8 @@ CDP 调试端口）都要有一个本地进程。桥做这一层，同时让浏�
 - **写请求 CSRF 防护**：CORS 拦不住副作用，所以非 GET 请求校验 `Sec-Fetch-Site` / `Origin`，
   恶意网页用 `<form method=POST>` 盲打会被 403（自测里有 4 条钉住这个行为）
 - 需要额外一层就启用 token：`TABBRIDGE_TOKEN=mysecret node bridge/server.mjs`
+- **桥会落盘浏览统计**：标签事件（含主机名，不含 path/query）与本机 SQLite 保留 30 天，
+  无痕窗口直接丢弃不入库；同步内容加密后进外部仓库，令牌与口令只从环境变量读
 
 ---
 

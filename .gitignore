@@ -1,3 +1,9 @@
+# 本地数据（桥的 SQLite / 同步工作副本；默认在 %LOCALAPPDATA%\TabDock）
+.tabdock/
+bridge/*.db
+bridge/*.db-wal
+bridge/*.db-shm
+
 # 开发废料
 scratch-*
 *.log

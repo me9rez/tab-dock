@@ -38,6 +38,13 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 
+import { loadConfig, redact } from './config.mjs';
+import { openStore, acquireLock } from './db.mjs';
+import { Tracker } from './events.mjs';
+import { createApi } from './api.mjs';
+import { createSyncer } from './sync.mjs';
+import { createGiteeTransport } from './gitee.mjs';
+
 // ---------------- 配置 ----------------
 
 function argOf(name, fallback) {
@@ -72,6 +79,70 @@ let extSocket = null;          // 当前扩展的 WS 连接
 let cmdSeq = 0;
 const pendingCmds = new Map(); // id -> resolve
 const sseClients = new Set();  // http.ServerResponse
+
+// ---------------- 存储 / 事件 / 同步 ----------------
+// 存储失败不拖垮标签桥：/tabs 之类照常工作，/docks 与 /stats 返回 503 并带原因。
+
+const cfg = loadConfig();
+const storage = initStorage();
+
+function initStorage() {
+  const out = { cfg, store: null, tracker: null, syncer: null, api: null, error: '', lock: null };
+  try {
+    out.lock = acquireLock(cfg.dataDir);
+  } catch (e) {
+    // 已经有实例在写同一个库：直接退出，避免同一 deviceId 双写
+    console.error('[TabDock] 另一个桥实例正在运行（pid ' + (e.pid || '?') + '），本实例退出');
+    process.exit(1);
+  }
+  try {
+    out.store = openStore(cfg.dbFile);
+    out.store.prune();
+  } catch (e) {
+    out.error = (e && e.code) || String(e && e.message);
+    log('存储不可用: ' + out.error);
+    return out;
+  }
+
+  let transport = null;
+  if (cfg.sync.transport === 'gitee') {
+    transport = createGiteeTransport(cfg);
+  } else {
+    cfg.sync.enabled = false;
+    out.error = out.error || ('transport-not-implemented:' + cfg.sync.transport);
+    log('传输层未实现: ' + cfg.sync.transport + '（改用 gitee 或等 gitrepo 实现）');
+  }
+  if (!transport) {
+    transport = {
+      name: 'none',
+      async list() { throw Object.assign(new Error('transport-not-implemented'), { code: 'transport-not-implemented' }); },
+      async read() { throw Object.assign(new Error('transport-not-implemented'), { code: 'transport-not-implemented' }); },
+      async write() { throw Object.assign(new Error('transport-not-implemented'), { code: 'transport-not-implemented' }); }
+    };
+  }
+
+  out.syncer = createSyncer({ cfg, store: out.store, transport, log });
+  out.tracker = new Tracker({ store: out.store, device: out.syncer.deviceId });
+  out.api = createApi({
+    cfg,
+    store: out.store,
+    syncer: out.syncer,
+    tracker: out.tracker,
+    getState: () => state,
+    sendJson,
+    runCommand,
+    broadcastSse,
+    log,
+    // 批次变化时把权威状态推给扩展；只有扩展连着才推，没连就等它下次 hello
+    pushDocksState: () => {
+      if (!extSocket || !state.connected || !out.api) return;
+      wsSend(extSocket, { type: 'docksState', docks: out.api.dockState() });
+    },
+    storageError: out.error,
+    liveCount: () => state.tabs.filter((t) => t.status !== 'unloaded' && !t.discarded).length
+  });
+  return out;
+}
 
 // ---------------- WebSocket（服务端最小实现） ----------------
 
@@ -209,11 +280,15 @@ function handleMessage(buf) {
     case 'hello': {
       state.browser = msg.browser || '';
       state.extVersion = msg.extVersion || '';
+      state.session = msg.browserSessionId || state.session || '';
+      state.deviceId = msg.deviceId || state.deviceId || '';
       state.connected = true;
       state.connectedSince = Date.now();
       state.lastExtPingAt = Date.now();
       log(`扩展已连接（${state.browser || 'unknown'} v${state.extVersion || '?'}）`);
       broadcastSse({ type: 'connected', browser: state.browser, at: Date.now() });
+      // 把权威批次状态推给扩展，popup 的本地缓存以它为准
+      if (storage.api) wsSend(extSocket, { type: 'docksState', docks: storage.api.dockState() });
       break;
     }
     case 'snapshot': {
@@ -225,6 +300,13 @@ function handleMessage(buf) {
       if (d.browser) state.browser = d.browser;
       if (d.extVersion) state.extVersion = d.extVersion;
       state.connected = true;
+      if (storage.tracker) {
+        try {
+          storage.tracker.feed({ ...d, session: state.session });
+        } catch (e) {
+          log('事件层失败: ' + (e && e.message));
+        }
+      }
       broadcastSse({
         type: 'snapshot',
         at: state.lastSnapshotAt,
@@ -244,6 +326,18 @@ function handleMessage(buf) {
     case 'ping': {
       state.lastExtPingAt = Date.now();
       wsSend(extSocket, { type: 'pong', at: Date.now() });
+      break;
+    }
+    case 'outbox': {
+      // 扩展离线时攒下的批次操作，重连后整批补传；opId 去重，重放安全
+      const ops = Array.isArray(msg.ops) ? msg.ops : [];
+      if (!storage.api) {
+        wsSend(extSocket, { type: 'outboxAck', opIds: ops.map((o) => o && o.opId).filter(Boolean), error: 'storage-unavailable' });
+        break;
+      }
+      const { acked } = storage.api.applyOps(ops);
+      wsSend(extSocket, { type: 'outboxAck', opIds: acked });
+      if (acked.length) storage.api.announce('outbox');
       break;
     }
     default:
@@ -417,8 +511,28 @@ async function handleRequest(req, res) {
     }
   }
 
+  // 新增的业务面（批次 / 统计 / 看板 / 同步）单独在 api.mjs 里，接管即返回
+  if (storage.api) {
+    const handled = await storage.api.handle(req, res, path, method, params);
+    if (handled) return undefined;
+  }
+
   if (path === '/health' && method === 'GET') {
-    return sendJson(res, 200, { ok: true, ...meta() });
+    return sendJson(res, 200, {
+      ok: true,
+      ...meta(),
+      session: state.session || '',
+      tabCount: state.tabs.length,
+      windowCount: state.windows.length,
+      storage: {
+        ok: !!storage.store,
+        error: storage.error,
+        db: storage.store ? storage.cfg.dbFile : null,
+        deviceId: storage.syncer ? storage.syncer.deviceId : null
+      },
+      sync: storage.syncer ? storage.syncer.status() : null,
+      syncConfig: redact(cfg).sync
+    });
   }
 
   if (path === '/tabs' && method === 'GET') {
@@ -559,11 +673,31 @@ server.listen(PORT, HOST, () => {
   log(`TabDock 桥已启动  http://${HOST}:${PORT}`);
   log(`  扩展连接地址: ws://${HOST}:${PORT}${WS_PATH}`);
   log(`  对外接口:     GET http://${HOST}:${PORT}/tabs`);
+  log(`  看板:         http://${HOST}:${PORT}/dashboard`);
   if (TOKEN) log('  已启用 token 校验');
+
+  if (storage.store) {
+    log(`  存储:         ${cfg.dbFile}`);
+    log(`  设备号:       ${storage.syncer ? storage.syncer.deviceId : '?'}`);
+    if (storage.syncer) {
+      const st = storage.syncer.status();
+      if (!st.configured) log('  同步:         未配置（需 TABDOCK_GITEE_TOKEN + TABDOCK_SYNC_PASSPHRASE）');
+      else log(`  同步:         ${st.transport} · 每 ${cfg.sync.intervalMin} 分钟`);
+      storage.syncer.start();
+    }
+    // 事件保留 30 天，每小时清一次；聚合与批次不动
+    const pruneTimer = setInterval(() => {
+      try { storage.store.prune(); } catch { /* noop */ }
+    }, 3600000);
+    if (pruneTimer.unref) pruneTimer.unref();
+  }
 });
 
 function shutdown() {
   log('正在关闭…');
+  try { if (storage.syncer) storage.syncer.stop(); } catch { /* noop */ }
+  try { if (storage.store) storage.store.close(); } catch { /* noop */ }
+  try { if (storage.lock) storage.lock.release(); } catch { /* noop */ }
   for (const res of sseClients) {
     try { res.end(); } catch { /* noop */ }
   }

@@ -129,16 +129,39 @@ const ICONS = {
   check: '<svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>',
 };
 const BATCH_KEY = 'batches';
-const MAX_BATCHES = 50;
+const MAX_BATCHES = 200;   // 同步会带来别的设备的批次，50 太小；上限由「静默截断」改为「到顶提示」
 
 function batchName(d = new Date()) {
   const p = (n) => String(n).padStart(2, '0');
   return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
 }
 
+// 批次里的页面可能是字符串（老数据 / 本地新建），也可能是 {url,title}（桥同步来的），
+// 在这里统一成 URL 字符串，下面所有渲染与匹配逻辑就不用各判一遍。
+function urlOfPage(p) {
+  return typeof p === 'string' ? p : ((p && p.url) || '');
+}
+
 async function loadBatches() {
   const o = await chrome.storage.local.get(BATCH_KEY);
-  return Array.isArray(o[BATCH_KEY]) ? o[BATCH_KEY] : [];
+  const list = Array.isArray(o[BATCH_KEY]) ? o[BATCH_KEY] : [];
+  return list.map((b) => ({
+    ...b,
+    repos: (b.repos || []).map(urlOfPage).filter(Boolean)
+  }));
+}
+
+/** 让后台把这次改动排进 outbox（离线时攒着，桥连上再补） */
+function queueDockOp(op) {
+  chrome.runtime.sendMessage({ type: 'dockOp', ops: [op] }, () => void chrome.runtime.lastError);
+}
+
+function newDockId() {
+  try {
+    return crypto.randomUUID();
+  } catch {
+    return 'd-' + Date.now() + '-' + Math.random().toString(16).slice(2, 10);
+  }
 }
 async function saveBatches(list) {
   await chrome.storage.local.set({ [BATCH_KEY]: list.slice(0, MAX_BATCHES) });
@@ -226,6 +249,8 @@ function renderBatches(batches) {
       }
       clearTimeout(armTimer);
       await saveBatches((await loadBatches()).filter((x) => x.id !== b.id));
+      // 删除只打墓碑：物理删除会让别的设备上的旧副本把它复活
+      queueDockOp({ type: 'delete', id: b.id });
       renderBatches(await loadBatches());
     });
 
@@ -317,8 +342,14 @@ $('saveBatch').addEventListener('click', async () => {
     const all = await loadBatches();
     // 和最近一批是同一组页面就不重复收藏
     if (all[0] && sameUrls(all[0].repos, repos)) { flashSave(ICONS.save, '与最近一批相同'); return; }
-    all.unshift({ id: Date.now(), name: batchName(), repos, at: Date.now() });
+    const dock = { id: newDockId(), name: batchName(), repos, at: Date.now() };
+    all.unshift(dock);
+    if (all.length >= MAX_BATCHES) {
+      // 到顶了：提示而不是静默丢（旧的 slice(0,50) 会把同步来的批次直接截掉）
+      flashSave(ICONS.save, '已达 ' + MAX_BATCHES + ' 批上限');
+    }
     await saveBatches(all);
+    queueDockOp({ type: 'upsert', dock: { id: dock.id, name: dock.name, repos: dock.repos, createdAt: dock.at } });
     renderBatches(await loadBatches());
     flashSave(ICONS.check, '已收藏');
     if ($('closeAfterSave').checked) {
@@ -330,6 +361,16 @@ $('saveBatch').addEventListener('click', async () => {
     console.error('[TabDock] 收藏失败', e);
     flashSave(ICONS.save, '收藏失败');
   }
+});
+
+// 打开统计面板（按桥地址自动推导端口，和 curl 行同一套推导）
+$('openDash').addEventListener('click', () => {
+  const ws = $('wsurl').textContent || '';
+  let base = 'http://127.0.0.1:17890';
+  try {
+    if (/^wss?:/i.test(ws.trim())) base = 'http://' + new URL(ws.trim()).host;
+  } catch { /* 保持默认 */ }
+  chrome.tabs.create({ url: base + '/dashboard' });
 });
 
 // 点击 curl 行复制命令（按桥地址自动推导端口）
@@ -351,3 +392,5 @@ refresh();
 refreshRepoCount();
 setInterval(refresh, 1500);
 loadBatches().then(renderBatches);
+// 打开 popup 时顺手催一次出站队列，别等下一轮重连
+chrome.runtime.sendMessage({ type: 'docksFlush' }, () => void chrome.runtime.lastError);

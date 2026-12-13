@@ -23,6 +23,140 @@ let keepAliveTimer = null;
 let wsUrl = DEFAULT_WS;
 let lastError = '';
 
+// ---------------- 身份与批次出站队列 ----------------
+
+// deviceId 持久（同步时要靠它区分设备）；browserSessionId 每个浏览器会话一个，
+// 存在 storage.session 里 —— 浏览器关掉就没了，正好对上「tab.id 会跨重启复用」这件事。
+const identity = { deviceId: '', session: '' };
+
+async function ensureIdentity() {
+  if (identity.deviceId && identity.session) return identity;
+  const local = await chrome.storage.local.get('deviceId');
+  let id = local.deviceId;
+  if (!id) {
+    const buf = crypto.getRandomValues(new Uint8Array(4));
+    id = [...buf].map((b) => b.toString(16).padStart(2, '0')).join('');
+    await chrome.storage.local.set({ deviceId: id });
+  }
+  identity.deviceId = id;
+
+  const sess = await chrome.storage.session.get('browserSessionId');
+  let sid = sess.browserSessionId;
+  if (!sid) {
+    sid = crypto.randomUUID();
+    await chrome.storage.session.set({ browserSessionId: sid });
+  }
+  identity.session = sid;
+  return identity;
+}
+
+const OUTBOX_KEY = 'dockOutbox';
+const CONFIRMED_KEY = 'docksConfirmed';   // 上一轮桥里出现过的 id，用来区分「未同步」与「他处已删」
+
+async function readOutbox() {
+  const o = await chrome.storage.local.get(OUTBOX_KEY);
+  return Array.isArray(o[OUTBOX_KEY]) ? o[OUTBOX_KEY] : [];
+}
+
+async function writeOutbox(list) {
+  await chrome.storage.local.set({ [OUTBOX_KEY]: list.slice(-100) });
+}
+
+/** 把攒下的批次操作发给桥。离线时不发，等 onopen 再补 —— 这就是 outbox 的全部意义 */
+async function flushOutbox() {
+  if (!connected) return 0;
+  const ops = await readOutbox();
+  if (!ops.length) return 0;
+  return send({ type: 'outbox', ops }) ? ops.length : 0;
+}
+
+function toPopupRepos(repos) {
+  return (repos || []).map((p) => (typeof p === 'string' ? p : (p && p.url) || '')).filter(Boolean);
+}
+
+/**
+ * 桥推来的权威批次状态 → 写进 popup 读的那个 key。
+ *
+ * 必须是「并集」而不是「覆盖」：桥可能还没收到本地的批次（比如刚装好、outbox 还没补传），
+ * 覆盖一次就等于把用户攒的收藏全删了 —— 这是踩过的坑。桥里有的以桥为准，桥里没有的保留本地。
+ */
+async function applyDocksState(docks) {
+  const stored = await chrome.storage.local.get(['batches', OUTBOX_KEY, CONFIRMED_KEY]);
+  const ops = Array.isArray(stored[OUTBOX_KEY]) ? stored[OUTBOX_KEY] : [];
+  const local = Array.isArray(stored.batches) ? stored.batches : [];
+  // 上一轮桥里有的 id：本地这批如果「曾经在桥里、现在不在了」，说明是别的设备删的，应该跟着消失；
+  // 从来没在桥里出现过的，才当成「还没同步出去」保留下来。
+  const confirmed = new Set(Array.isArray(stored[CONFIRMED_KEY]) ? stored[CONFIRMED_KEY].map(String) : []);
+  const byId = new Map();
+  for (const d of docks || []) {
+    byId.set(String(d.id), {
+      id: d.id,
+      name: d.name,
+      repos: toPopupRepos(d.repos),
+      at: d.createdAt || Date.now()
+    });
+  }
+  const remoteIds = [...byId.keys()];
+  for (const b of local) {
+    if (!b || b.id == null) continue;
+    const id = String(b.id);
+    if (byId.has(id)) continue;
+    if (confirmed.has(id)) continue;     // 桥里消失过 → 视为删除
+    byId.set(id, b);
+  }
+  let list = [...byId.values()];
+  for (const op of ops) {
+    if (!op) continue;
+    if (op.type === 'delete') list = list.filter((x) => String(x.id) !== String(op.id));
+    else if (op.type === 'upsert' && op.dock) {
+      const d = op.dock;
+      list = list.filter((x) => String(x.id) !== String(d.id));
+      list.unshift({ id: d.id, name: d.name, repos: toPopupRepos(d.repos), at: d.createdAt || Date.now() });
+    }
+  }
+  list.sort((a, b) => (b.at || 0) - (a.at || 0));
+  await chrome.storage.local.set({
+    batches: list,
+    [CONFIRMED_KEY]: remoteIds,
+    docksSyncedAt: Date.now()
+  });
+}
+
+// 一次性迁移：升级前 popup 里的批次从没走过 outbox，不主动补传就永远同步不出去。
+// 用 id 幂等，重启多播几次也无害。
+const SEED_KEY = 'batchesSeeded';
+
+async function seedLocalBatches() {
+  const o = await chrome.storage.local.get([SEED_KEY, 'batches']);
+  if (o[SEED_KEY]) return 0;
+  const list = Array.isArray(o.batches) ? o.batches : [];
+  if (list.length) {
+    await enqueueDockOps(list.map((b) => ({
+      type: 'upsert',
+      dock: {
+        id: String(b.id),
+        name: b.name || '',
+        repos: toPopupRepos(b.repos),
+        createdAt: b.at || Date.now()
+      }
+    })));
+  }
+  await chrome.storage.local.set({ [SEED_KEY]: true });
+  return list.length;
+}
+
+async function enqueueDockOps(ops) {
+  const box = await readOutbox();
+  const cleaned = (ops || []).filter((o) => o && o.type).map((o) => ({
+    ...o,
+    opId: o.opId || crypto.randomUUID()
+  }));
+  if (!cleaned.length) return 0;
+  await writeOutbox(box.concat(cleaned));
+  await flushOutbox();
+  return cleaned.length;
+}
+
 // ---------------- 工具 ----------------
 
 function detectBrowser() {
@@ -83,6 +217,9 @@ async function collectSnapshot() {
     browser: detectBrowser(),
     extVersion: chrome.runtime.getManifest().version,
     at: Date.now(),
+    // 事件层的主键靠 (session, tabId)：tab.id 跨浏览器重启会复用
+    session: identity.session || '',
+    deviceId: identity.deviceId || '',
     windows,
     tabs
   };
@@ -163,13 +300,18 @@ function connect() {
     connected = true;
     retryDelay = 1000;
     lastError = '';
+    try { await ensureIdentity(); } catch (e) { /* 身份拿不到也能连，只是事件主键会退化 */ }
+    try { await seedLocalBatches(); } catch (e) { /* 播种失败不影响连接 */ }
     send({
       type: 'hello',
       browser: detectBrowser(),
       extVersion: chrome.runtime.getManifest().version,
-      pid: 'sw'
+      pid: 'sw',
+      deviceId: identity.deviceId || '',
+      browserSessionId: identity.session || ''
     });
     await pushNow();
+    await flushOutbox();
     startKeepAlive();
   };
 
@@ -189,6 +331,15 @@ function connect() {
       case 'refresh':
         await pushNow();
         break;
+      case 'docksState':
+        await applyDocksState(msg.docks || []);
+        break;
+      case 'outboxAck': {
+        const acked = new Set(msg.opIds || []);
+        const rest = (await readOutbox()).filter((op) => !acked.has(op.opId));
+        await writeOutbox(rest);
+        break;
+      }
       case 'cmd':
         await handleCommand(msg);
         break;
@@ -251,6 +402,11 @@ async function handleCommand(msg) {
       if (msg.tabId == null) throw new Error('tabId required');
       await chrome.tabs.reload(msg.tabId);
       result = { ok: true };
+    } else if (action === 'open') {
+      // 批次「启航」用的：后台开标签，默认不抢焦点
+      if (!msg.url) throw new Error('url required');
+      const tab = await chrome.tabs.create({ url: String(msg.url), active: msg.active === true });
+      result = { ok: true, tabId: tab ? tab.id : null };
     } else {
       result = { ok: false, error: 'unknown-action:' + String(action) };
     }
@@ -319,6 +475,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     connect();
     sendResponse({ ok: true });
     return false;
+  }
+  if (msg && msg.type === 'dockOp') {
+    enqueueDockOps(msg.ops || (msg.op ? [msg.op] : []))
+      .then((n) => sendResponse({ ok: true, queued: n, connected }))
+      .catch((e) => sendResponse({ ok: false, error: String(e && e.message) }));
+    return true;
+  }
+  if (msg && msg.type === 'docksFlush') {
+    flushOutbox()
+      .then((n) => sendResponse({ ok: true, sent: n, connected }))
+      .catch((e) => sendResponse({ ok: false, error: String(e && e.message) }));
+    return true;
   }
   return false;
 });

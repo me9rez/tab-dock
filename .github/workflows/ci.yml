@@ -18,5 +18,7 @@ jobs:
           for f in bridge/*.mjs extension/*.js test/*.mjs; do
             node --check "$f"
           done
-      - name: 端到端自测（30 项）
+      - name: 离线单测（HLC / 合并 / 加密 / 事件 / 同步）
+        run: node test/unit.mjs
+      - name: 端到端自测
         run: node test/selftest.mjs

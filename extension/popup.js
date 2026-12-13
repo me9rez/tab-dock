@@ -98,17 +98,18 @@ function extractGithubPages(tabs) {
 
 let lastRepos = [];   // 归一化仓库列表（给「GitHub 项目」复制行用）
 let lastPages = [];   // 原始页面 URL（给批次收藏用）
+// 现查一遍并返回结果：点按钮时 await 它，别用 popup 打开那一刻的旧快照
 function refreshRepoCount() {
-  chrome.tabs.query({}, (tabs) => {
+  return chrome.tabs.query({}).then((tabs) => {
     lastRepos = extractGithubRepos(tabs);
     lastPages = extractGithubPages(tabs);
     $('repoCount').textContent = lastRepos.length + ' 个';
+    return { repos: lastRepos, pages: lastPages };
   });
 }
 
 $('copyrepos').addEventListener('click', async () => {
-  refreshRepoCount(); // 点的时候现查一遍，保证新鲜
-  const repos = lastRepos;
+  const { repos } = await refreshRepoCount(); // 点的时候现查一遍，保证新鲜
   if (!repos.length) return;
   const text = REPO_PROMPT + '\n' + repos.map((u) => '- ' + u).join('\n');
   try {
@@ -292,21 +293,43 @@ async function closeCollectedTabs(repos) {
   return ids.length;
 }
 
-$('saveBatch').addEventListener('click', async () => {
-  refreshRepoCount();          // 点的时候现查，保证新鲜
-  const repos = lastPages;     // 存原始 URL，恢复时连子页一起还原
-  if (!repos.length) return;
-  const all = await loadBatches();
-  // 和最近一批完全相同就不重复收藏
-  if (all[0] && all[0].repos.length === repos.length && all[0].repos.join() === repos.join()) return;
-  all.unshift({ id: Date.now(), name: batchName(), repos, at: Date.now() });
-  await saveBatches(all);
-  renderBatches(await loadBatches());
-  if ($('closeAfterSave').checked) await closeCollectedTabs(repos);
-  refreshRepoCount();          // 关完刷新计数（开了开关的话会归零）
+// 收藏按钮短暂换文案，让每次点击都有可见结果（成功 / 没东西可存 / 重复）
+let saveBtnTimer = null;
+function flashSave(icon, text) {
   const btn = $('saveBatch');
-  btn.innerHTML = ICONS.check + '<span>已收藏</span>';
-  setTimeout(() => { btn.innerHTML = ICONS.save + '<span>收藏当前</span>'; }, 1200);
+  btn.innerHTML = icon + '<span>' + text + '</span>';
+  clearTimeout(saveBtnTimer);
+  saveBtnTimer = setTimeout(() => {
+    btn.innerHTML = ICONS.save + '<span>收藏当前</span>';
+  }, 1400);
+}
+
+function sameUrls(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  const set = new Set(b);
+  return a.every((u) => set.has(u));
+}
+
+$('saveBatch').addEventListener('click', async () => {
+  try {
+    const { pages: repos } = await refreshRepoCount(); // 点的时候现查，保证新鲜
+    if (!repos.length) { flashSave(ICONS.save, '没有可收藏的页面'); return; }
+    const all = await loadBatches();
+    // 和最近一批是同一组页面就不重复收藏
+    if (all[0] && sameUrls(all[0].repos, repos)) { flashSave(ICONS.save, '与最近一批相同'); return; }
+    all.unshift({ id: Date.now(), name: batchName(), repos, at: Date.now() });
+    await saveBatches(all);
+    renderBatches(await loadBatches());
+    flashSave(ICONS.check, '已收藏');
+    if ($('closeAfterSave').checked) {
+      await closeCollectedTabs(repos);
+      await refreshRepoCount();    // 关完刷新计数（开了开关的话会归零）
+    }
+  } catch (e) {
+    // 写 storage 失败等情况：至少让用户看到，不再静默
+    console.error('[TabDock] 收藏失败', e);
+    flashSave(ICONS.save, '收藏失败');
+  }
 });
 
 // 点击 curl 行复制命令（按桥地址自动推导端口）

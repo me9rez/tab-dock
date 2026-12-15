@@ -203,7 +203,9 @@ console.log('▶ 收藏榜与热力图');
 console.log('▶ 同步编排');
 {
   const shared = new Map();
-  const revOf = (p) => 'rev-' + crypto.createHash('sha1').update(p).digest('hex').slice(0, 8);
+  // rev 跟着内容走（Gitee 的 sha 就是内容哈希），这样「远端被改过」才会真的表现为 sha 过期
+  const revOf = (p) => 'rev-' + crypto.createHash('sha1')
+    .update(p + ':').update(shared.has(p) ? shared.get(p) : Buffer.alloc(0)).digest('hex').slice(0, 8);
   const mem = {
     name: 'mem',
     async list(prefix) {
@@ -286,6 +288,20 @@ console.log('▶ 同步编排');
   // dry-run 不写
   const dry = await A.syncer.runOnce({ dryRun: true, reason: 'dry' });
   check('dry-run 只出计划', dry.dryRun === true && typeof dry.pushed === 'boolean', dry);
+
+  // rollup 的 sha 过期也要能自愈（之前只有 peer 有重试，rollup 会卡死在 Blob SHA does not match）
+  const today = new Date();
+  const day = today.getFullYear() + '-' + String(today.getMonth() + 1).padStart(2, '0') + '-' + String(today.getDate()).padStart(2, '0');
+  const month = day.slice(0, 7);
+  const rPath = 'rollup/' + A.syncer.deviceId + '-' + month + '.json';
+  A.store.rollup.bump(day, A.syncer.deviceId, 'tabs_opened', 'github.com', 1);
+  await A.syncer.runOnce({ reason: 't' });
+  check('rollup 文件已推送', shared.has(rPath), [...shared.keys()]);
+  shared.set(rPath, Buffer.from('{"forged":true}'));            // 远端 sha 变了，本地缓存还是旧的
+  A.store.rollup.bump(day, A.syncer.deviceId, 'tabs_opened', 'github.com', 1);
+  const r3 = await A.syncer.runOnce({ reason: 't' });
+  check('rollup sha 过期重读后重试成功', r3.retried === true && A.syncer.status().lastError === '', A.syncer.status());
+  check('重试后缓存了最新 sha', A.store.meta.get('sync.rev.' + rPath) === revOf(rPath));
 }
 
 console.log('');

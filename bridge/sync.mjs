@@ -191,6 +191,27 @@ export function createSyncer({ cfg, store, transport, log = () => {} }) {
         }
       }
 
+      // 推自己的文件：sha 过期时拿最新 sha 覆盖一次（自己的文件自己有主权）。
+      // Gitee 的实现不走 409/422，而是 400 + "Blob SHA does not match"，实测过才这么判。
+      // peer 和 rollup 都要走这条路径——之前只有 peer 有重试，rollup 撞上过期 sha 就一直失败。
+      async function pushOwn(path, buf, message) {
+        try {
+          const w = await transport.write(path, buf, knownSha(path), message);
+          if (w && !w.rev) w.rev = await freshRev(path);   // 响应没带 sha 时别让缓存卡在旧值上
+          return w;
+        } catch (e) {
+          if (!isStaleSha(e)) { e.syncPath = path; throw e; }
+          const cur = await transport.read(path);
+          const w = await transport.write(path, buf, cur ? cur.rev : '', message);
+          if (w && !w.rev) w.rev = cur ? cur.rev : await freshRev(path);
+          result.retried = true;
+          return w;
+        }
+      }
+      async function freshRev(path) {
+        try { const cur = await transport.read(path); return cur ? cur.rev : ''; } catch { return ''; }
+      }
+
       // ---- 3. 推自己：内容没变就不写，省调用次数 ----
       // 哈希只算批次内容：载荷里的 at 每次都不一样，把它算进哈希会导致「没变化也重传」，
       // 多花调用次数还可能撞限流。这是真仓库探针发现的，别改回去。
@@ -202,23 +223,9 @@ export function createSyncer({ cfg, store, transport, log = () => {} }) {
         result.plan = 'peers=' + peerFiles.length + ', push=' + result.pushed;
       } else if (changed(peerPath(), docksHash)) {
         const sealed = seal(key, peerPath(), docksPlain);
-        try {
-          const w = await transport.write(peerPath(), sealed, knownSha(peerPath()), 'sync: ' + deviceId);
-          markPushed(peerPath(), docksHash, w.rev);
-          result.pushed = true;
-        } catch (e) {
-          // sha 过期：拿最新 sha 覆盖一次（自己的文件自己有主权）。
-          // Gitee 的实现不走 409/422，而是 400 + "Blob SHA does not match"，实测过才这么判。
-          if (isStaleSha(e)) {
-            const cur = await transport.read(peerPath());
-            const w = await transport.write(peerPath(), sealed, cur ? cur.rev : '', 'sync: ' + deviceId);
-            markPushed(peerPath(), docksHash, w.rev);
-            result.pushed = true;
-            result.retried = true;
-          } else {
-            throw e;
-          }
-        }
+        const w = await pushOwn(peerPath(), sealed, 'sync: ' + deviceId);
+        markPushed(peerPath(), docksHash, w.rev);
+        result.pushed = true;
       }
 
       const rows = store.rollup.rows({ deviceId }).filter((r) => r.day.startsWith(month));
@@ -228,7 +235,7 @@ export function createSyncer({ cfg, store, transport, log = () => {} }) {
         const rPath = rollupPath(month);
         if (!dryRun && changed(rPath, rHash)) {
           const sealed = seal(key, rPath, rollupPlain);
-          const w = await transport.write(rPath, sealed, knownSha(rPath), 'sync: ' + deviceId + ' rollup');
+          const w = await pushOwn(rPath, sealed, 'sync: ' + deviceId + ' rollup');
           markPushed(rPath, rHash, w.rev);
         }
       }
@@ -240,7 +247,8 @@ export function createSyncer({ cfg, store, transport, log = () => {} }) {
       state.lastResult = result;
       return result;
     } catch (e) {
-      state.lastError = (e && (e.code ? e.code + (e.platformMessage ? ': ' + e.platformMessage : '') : e.message)) || String(e);
+      state.lastError = ((e && (e.code ? e.code + (e.platformMessage ? ': ' + e.platformMessage : '') : e.message)) || String(e))
+        + (e && e.syncPath ? ' [' + e.syncPath + ']' : '');
       state.backoffMs = Math.min(state.backoffMs ? state.backoffMs * 2 : BACKOFF_START, BACKOFF_MAX);
       state.lastResult = { ...result, error: state.lastError };
       throw e;

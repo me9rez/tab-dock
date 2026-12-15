@@ -189,6 +189,14 @@ console.log('▶ 收藏榜与热力图');
   check('页面数单独统计', top.pages === 3, top);
   const foo = rank.repos.find((r) => r.repo === 'foo/bar');
   check('并列时按页面数再排', !!foo && foo.times === 2 && foo.pages === 2, foo);
+
+  const hit = repoRanking(store, 30, 10, 'JSON-RENDER');     // 大小写不敏感
+  check('搜索按仓库名过滤', hit.repos.length === 1 && hit.repos[0].repo === 'vercel-labs/json-render' && hit.matched === 1 && hit.count === 2, hit);
+  check('搜索带 owner 也能命中', repoRanking(store, 30, 10, 'vercel-labs').repos.length === 1);
+  const miss = repoRanking(store, 30, 10, 'nothing-here');
+  check('搜索无匹配返回空且保留总数', miss.repos.length === 0 && miss.matched === 0 && miss.count === 2, miss);
+  const trunc = repoRanking(store, 30, 1, 'a');              // 两个仓库名都含 a，matched 是过滤后的总数
+  check('搜索后 limit 生效而 matched 为过滤总数', trunc.matched === 2 && trunc.repos.length === 1, trunc);
 }
 
 // ---------------- 同步（内存 transport 顶替 Gitee） ----------------

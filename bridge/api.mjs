@@ -287,8 +287,9 @@ export function createApi(ctx) {
     'GET /stats/repos': (res, q) => {
       if (!requireStore(res)) return;
       const days = parseRangeDays(q.get('range'));
-      const limit = Number(q.get('limit')) || 24;
-      return sendJson(res, 200, { ok: true, ...repoRanking(store, days, limit) });
+      const query = String(q.get('q') || '').trim();
+      const limit = Math.min(500, Number(q.get('limit')) || (query ? 200 : 24));
+      return sendJson(res, 200, { ok: true, ...repoRanking(store, days, limit, query) });
     },
 
     'GET /stats/devices': (res) => {

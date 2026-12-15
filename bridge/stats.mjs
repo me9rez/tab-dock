@@ -203,8 +203,9 @@ export function collections(store, days = 365) {
   };
 }
 
-/** 仓库收藏榜：times = 出现在多少个批次里，pages = 该仓库的页面条目数 */
-export function repoRanking(store, days = 365, limit = 24) {
+/** 仓库收藏榜：times = 出现在多少个批次里，pages = 该仓库的页面条目数
+ *  query 非空时按仓库名（owner/name，不区分大小写）做子串过滤，匹配后再截断 limit */
+export function repoRanking(store, days = 365, limit = 24, query = '') {
   const fromTs = Date.now() - days * 86400000;
   const map = new Map();
   for (const d of liveDocksIn(store, fromTs)) {
@@ -230,10 +231,14 @@ export function repoRanking(store, days = 365, limit = 24) {
       map.set(repo, cur);
     }
   }
-  const repos = [...map.values()]
+  const q = String(query || '').trim().toLowerCase();
+  const matched = q
+    ? [...map.values()].filter((r) => r.repo.toLowerCase().includes(q))
+    : [...map.values()];
+  const repos = matched
     .sort((a, b) => b.times - a.times || b.pages - a.pages || (a.repo < b.repo ? -1 : 1))
     .slice(0, limit);
-  return { range: { days }, count: map.size, repos };
+  return { range: { days }, count: map.size, matched: matched.length, query: q, repos };
 }
 
 /** 当前这一刻的标签数（来自桥内存里的最新快照） */

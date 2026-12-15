@@ -36,5 +36,19 @@ cmd = """" & nodeExe & """ """ & scriptPath & """ --port " & port
 
 Set sh = CreateObject("WScript.Shell")
 sh.CurrentDirectory = workDir
-' 0 = 隐藏窗口，True = 等待子进程退出（让任务保持 Running 并受管理）
-sh.Run cmd, 0, True
+
+' 同步用的两个密钥只从环境变量读（TABDOCK_GITEE_TOKEN / TABDOCK_SYNC_PASSPHRASE）。
+' 由 keymgr CLI 注入到子进程环境里，密钥不落盘：
+'   keymgr run --with gitee=TABDOCK_GITEE_TOKEN --with TABDOCK_SYNC_PASSPHRASE=TABDOCK_SYNC_PASSPHRASE -- <node 命令>
+' broker.json 只在 Keymgr 桌面应用已解锁且开启「CLI 访问」时存在；
+' 没有它（应用没开 / 锁着）就退化为直接起桥：桥照常工作，只是同步未配置。
+Dim brokerFile, keymgrExe, keymgrCmd
+brokerFile = sh.ExpandEnvironmentStrings("%APPDATA%\keymgr\broker.json")
+keymgrExe = sh.ExpandEnvironmentStrings("%USERPROFILE%\.local\bin\keymgr.exe")
+If fso.FileExists(brokerFile) And fso.FileExists(keymgrExe) Then
+    keymgrCmd = """" & keymgrExe & """ run --with gitee=TABDOCK_GITEE_TOKEN --with TABDOCK_SYNC_PASSPHRASE=TABDOCK_SYNC_PASSPHRASE -- " & cmd
+    sh.Run keymgrCmd, 0, True
+Else
+    ' 0 = 隐藏窗口，True = 等待子进程退出（让任务保持 Running 并受管理）
+    sh.Run cmd, 0, True
+End If

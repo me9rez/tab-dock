@@ -128,9 +128,10 @@
     border-top:1px solid var(--line); flex-wrap:wrap; border-radius:9px;
   }
   #docks .dock:hover { background:color-mix(in srgb, var(--accent) 6%, transparent); }
-  #docks .dock .dn { cursor:pointer; }
+  #docks .dock .dn { cursor:pointer; display:flex; align-items:center; gap:9px; }
   #docks .dock .dn:hover b { color:var(--accent); }
-  #docks .dock .caret { display:inline-block; width:12px; color:var(--dim); font-size:11px; transition:transform .12s; transform:rotate(0deg); }
+  #docks .dock .dtxt { flex:1; min-width:0; }
+  #docks .dock .caret { flex:0 0 auto; width:12px; text-align:center; color:var(--dim); font-size:10px; line-height:1; transition:transform .12s; transform:rotate(0deg); }
   #docks .dock.open .caret { transform:rotate(90deg); }
   .pages { flex:1 0 100%; display:none; flex-direction:column; gap:10px; margin:4px 0 10px 18px; padding:2px 0 2px 12px; border-left:2px solid var(--line); }
   .dock.open .pages { display:flex; }
@@ -498,8 +499,9 @@ function renderDocks(d) {
     var open = !!state.open[x.id];
     return '<div class="dock' + (open ? ' open' : '') + '" data-id="' + escapeHtml(x.id) + '">' +
       '<div class="dn" role="button" tabindex="0">' +
-      '<b><span class="caret">▶</span>' + escapeHtml(x.name) + '</b>' +
-      '<span>' + urls.length + ' 个页面 · ' + repoCount + ' 个仓库 · ' + (age ? age + ' 天前' : '今天') + '</span></div>' +
+      '<span class="caret">▶</span>' +
+      '<div class="dtxt"><b>' + escapeHtml(x.name) + '</b>' +
+      '<span>' + urls.length + ' 个页面 · ' + repoCount + ' 个仓库 · ' + (age ? age + ' 天前' : '今天') + '</span></div></div>' +
       '<button class="sail">启航</button>' +
       '<div class="pages">' + pagesHtml(x.repos) + '</div>' +
       '</div>';
